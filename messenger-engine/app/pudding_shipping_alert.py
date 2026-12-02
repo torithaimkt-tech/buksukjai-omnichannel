@@ -1,0 +1,601 @@
+"""BukSukjai Delayed & Return-Risk Parcel Alert Engine via พุดดิ้ง🍮 (@346zyzej).
+
+Strictly isolated to `ข้าวบุกสุขใจ` (`ShopId == 20759963`) ONLY:
+- Sends ONCE per day at 07:00 AM Bangkok time (`07:00–07:59` BKK) into `กลุ่ม ข้าวบุกคุณพลอยรวม` (`C5b961d8bd8703af909d4ed769d63a18a`).
+- 100% SILENT on days with 0 delayed/return-risk parcels (never sends "no issues today" filler messages).
+- 100% SILENT on group join / group chat messages.
+- Old 01:00 AM 3-Page Admin Report is permanently disabled (`report_1am_enabled = False`).
+"""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+import json
+import logging
+from pathlib import Path
+import re
+from typing import Any
+
+import httpx
+
+from . import admin_monitor_report, database, jst_erp, parcel_tracker
+from .config_loader import get_page_by_brand_id
+
+logger = logging.getLogger(__name__)
+
+BKK_TZ = timezone(timedelta(hours=7))
+BUKSUKJAI_SHOP_ID = 20759963
+ALERT_STATE_FILE = Path(__file__).resolve().parent.parent / "shipping_alert_state.json"
+DB_STATE_PSID = "coachbot:shipping_alert:state_v1"
+
+COURIER_CALL_CENTERS = {
+    "J&T": "1470 (J&T Call Center)",
+    "FLASH": "1436 (Flash Call Center)",
+    "SPX": "02-017-8399 (SPX Express)",
+    "KERRY": "1217 (KEX Express)",
+    "THAILAND POST": "1545 (ไปรษณีย์ไทย)",
+}
+
+PHONE_10_RE = re.compile(r"(?<!\d)(0[2689]\d{7,8})(?!\d)")
+JT_BRANCH_STAFF_RE = re.compile(r"พนักงานนำจ่ายของ【([^】]+)】\s*【([^】]+)】")
+JT_BRANCH_PROBLEM_RE = re.compile(r"【([^】]+)】ได้ทำการสแกน【([^】]+)】")
+
+
+def load_shipping_alert_state() -> dict[str, Any]:
+    default_st: dict[str, Any] = {
+        "enabled": True,
+        "brand_scope": "buksukjai_only",
+        "min_send_date": "2026-11-22",
+        "delay_hours_threshold": 72.0,
+        "repeat_delivery_attempts_threshold": 2,
+        "send_hour_bkk": 7,
+        "last_scan_date": "",
+        "last_scan_at": "",
+        "alerted_orders": {},
+    }
+    file_st: dict[str, Any] = {}
+    if ALERT_STATE_FILE.exists():
+        try:
+            raw = json.loads(ALERT_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                file_st = raw
+        except Exception as exc:
+            logger.warning("Failed to read shipping_alert_state.json: %s", exc)
+
+    db_st: dict[str, Any] = {}
+    try:
+        sess = database.get_or_create_session(
+            psid=DB_STATE_PSID,
+            brand_id="coachbot",
+            platform="internal_state",
+            external_user_id="shipping_alert_state",
+            customer_name="Pudding Shipping Alert State",
+        )
+        if sess and sess.notes and sess.notes.strip().startswith("{"):
+            parsed_db = json.loads(sess.notes)
+            if isinstance(parsed_db, dict):
+                db_st = parsed_db
+    except Exception:
+        pass
+
+    merged = dict(default_st)
+    merged.update(file_st)
+    if str(db_st.get("last_scan_date") or "") > str(merged.get("last_scan_date") or ""):
+        merged["last_scan_date"] = db_st["last_scan_date"]
+        merged["last_scan_at"] = db_st.get("last_scan_at") or merged.get("last_scan_at", "")
+
+    merged_orders = dict(file_st.get("alerted_orders") or {})
+    for oid, rec in (db_st.get("alerted_orders") or {}).items():
+        if not isinstance(rec, dict):
+            continue
+        cur = merged_orders.get(oid)
+        if not isinstance(cur, dict) or str(rec.get("last_alerted_at") or "") >= str(cur.get("last_alerted_at") or ""):
+            merged_orders[oid] = rec
+    merged["alerted_orders"] = merged_orders
+    return merged
+
+
+def save_shipping_alert_state(state: dict[str, Any]) -> None:
+    try:
+        ALERT_STATE_FILE.write_text(
+            json.dumps(state, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except Exception as exc:
+        logger.warning("Failed to save shipping_alert_state.json: %s", exc)
+
+    try:
+        compact = {
+            "last_scan_date": state.get("last_scan_date", ""),
+            "last_scan_at": state.get("last_scan_at", ""),
+            "alerted_orders": state.get("alerted_orders", {}),
+        }
+        database.get_or_create_session(
+            psid=DB_STATE_PSID,
+            brand_id="coachbot",
+            platform="internal_state",
+            external_user_id="shipping_alert_state",
+            customer_name="Pudding Shipping Alert State",
+        )
+        database.update_session_meta(psid=DB_STATE_PSID, notes=json.dumps(compact, ensure_ascii=False))
+    except Exception as exc:
+        logger.debug("Could not mirror shipping_alert_state into DB: %s", exc)
+
+
+def _extract_destination_courier_contact(
+    courier_name: str,
+    tracking_no: str,
+    customer_phone: str,
+    events: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Extract destination courier phone (if present in scan), branch code, delivery staff name, and 1-click lookup link."""
+    driver_phone = ""
+    dest_branch = ""
+    dest_staff = ""
+    track_link = ""
+
+    # Scan newest -> oldest for delivery hub / driver info (skip pickup hub `03Bang Yai057`)
+    for idx, ev in enumerate(events):
+        st_txt = str(ev.get("LogisticsStatus") or "").strip()
+        desc = str(ev.get("Description") or "").strip()
+        qlink = str(ev.get("LogisticsQueryLink") or "").strip()
+        if qlink and not track_link:
+            track_link = qlink
+
+        is_pickup_event = (
+            "รับพัสดุ" in st_txt
+            or "on the way to pick up" in desc.lower()
+            or "failed pickup" in desc.lower()
+            or "03Bang Yai057" in desc
+        )
+        if not is_pickup_event and not driver_phone:
+            m_ph = PHONE_10_RE.search(desc.replace("-", "").replace(" ", ""))
+            if m_ph and m_ph.group(1) != customer_phone:
+                driver_phone = m_ph.group(1)
+
+        if not dest_branch:
+            m_staff = JT_BRANCH_STAFF_RE.search(desc)
+            if m_staff and "03Bang Yai057" not in m_staff.group(1) and "03Bang Yai10" not in m_staff.group(1):
+                dest_branch = m_staff.group(1).strip()
+                dest_staff = m_staff.group(2).replace(",", " ").strip()
+
+        if not dest_branch:
+            m_prob = JT_BRANCH_PROBLEM_RE.search(desc)
+            if m_prob and "03Bang Yai057" not in m_prob.group(1):
+                dest_branch = m_prob.group(1).strip()
+
+    c_upper = courier_name.upper()
+    call_center = "1470 (J&T Call Center)"
+    for key, val in COURIER_CALL_CENTERS.items():
+        if key in c_upper:
+            call_center = val
+            break
+
+    if not track_link and ("J&T" in c_upper or tracking_no.startswith("86")):
+        track_link = f"https://jtexpress.co.th/service/track?waybillNo={tracking_no}"
+
+    last4 = customer_phone[-4:] if len(customer_phone) >= 4 and customer_phone[-4:].isdigit() else ""
+
+    if driver_phone:
+        contact_line = driver_phone
+        if dest_staff or dest_branch:
+            extra = " · ".join(x for x in (dest_staff, f"สาขา {dest_branch}" if dest_branch else "") if x)
+            contact_line = f"{driver_phone} ({extra})"
+    else:
+        parts = []
+        if dest_branch:
+            parts.append(f"สาขา {dest_branch}")
+        if dest_staff:
+            parts.append(f"พนง. {dest_staff}")
+        parts.append(f"โทร {call_center}")
+        contact_line = " | ".join(parts)
+
+    return {
+        "driver_phone": driver_phone,
+        "dest_branch": dest_branch,
+        "dest_staff": dest_staff,
+        "call_center": call_center,
+        "track_link": track_link,
+        "customer_last4": last4,
+        "contact_display": contact_line,
+    }
+
+
+def classify_parcel_issue(
+    order_row: dict[str, Any],
+    events: list[dict[str, Any]],
+    now_bkk: datetime | None = None,
+    delay_hours_threshold: float = 72.0,
+    repeat_attempts_threshold: int = 2,
+) -> dict[str, Any] | None:
+    """Inspect trajectory events and return issue classification if delayed, stuck, problem-scanned, or returning.
+
+    Tier severity (higher = more urgent; re-alerts if an order escalates to a higher tier):
+    - Tier 3 (`return_initiated`): `ตีกลับพัสดุ` / `being returned to the seller` (แต่ยังไม่เซ็นรับตีกลับเข้าโกดังเรา)
+    - Tier 2 (`problem_scan`): `พัสดุมีปัญหา` / `พัสดุตกค้าง` / `attempt to deliver ... failed` / `could not be contacted`
+    - Tier 1 (`delayed_or_repeated`): `นำจ่ายพัสดุ` ซ้ำ >= 2 วันยังไม่เซ็นรับ หรือ ส่งออกเกิน 72 ชม. ยังไม่ถึงลูกค้า
+    """
+    cur_now = now_bkk or datetime.now(BKK_TZ)
+    if not events:
+        return None
+
+    latest = events[0]
+    latest_st = str(latest.get("LogisticsStatus") or "").strip()
+    latest_desc = str(latest.get("Description") or "").strip()
+    latest_time = str(latest.get("OperationTime") or "").strip()
+
+    # Skip orders already delivered to customer OR already returned back & signed at seller warehouse
+    if ("ตีกลับ" not in latest_st and "ตีกลับ" not in latest_desc and "return" not in latest_desc.lower()) and (
+        "เซ็นรับ" in latest_st
+        or "เซ็นรับแล้ว" in latest_desc
+        or "จัดส่งสำเร็จ" in latest_desc
+        or "has been delivered" in latest_desc.lower()
+        or str(order_row.get("LogisticsStatus") or "").strip() in ("Delivered", "Signed")
+    ):
+        return None
+
+    if "เซ็นรับพัสดุตีกลับ" in latest_st or "ถูกตีกลับและเซ็นรับแล้ว" in latest_desc or "has been returned to the seller" in latest_desc.lower():
+        return None
+
+    # Check all events for active return or problem scans
+    has_return_initiated = False
+    return_ev = None
+    has_problem_scan = False
+    problem_ev = None
+    delivery_attempt_days: set[str] = set()
+    delivery_attempt_count = 0
+    pickup_dt: datetime | None = None
+
+    for ev in events:
+        st_txt = str(ev.get("LogisticsStatus") or "").strip()
+        desc_txt = str(ev.get("Description") or "").strip()
+        op_time = str(ev.get("OperationTime") or "").strip()
+        low_desc = desc_txt.lower()
+
+        if "รับพัสดุ" == st_txt or "รับพัสดุแล้ว" in desc_txt or "collected by our carrier" in low_desc:
+            dt = parcel_tracker._parse_bkk_dt(op_time)
+            if dt and (pickup_dt is None or dt < pickup_dt):
+                pickup_dt = dt
+
+        if "ตีกลับพัสดุ" in st_txt or "ขอตีกลับพัสดุ" in desc_txt or "being returned to the seller" in low_desc or "will be returned to the seller" in low_desc:
+            if not has_return_initiated:
+                has_return_initiated = True
+                return_ev = ev
+
+        # Note: J&T mistranslates Chinese `拆袋` (unbagging mail sack at morning arrival) as `สแกน【พัสดุตกค้าง】`,
+        # which is NOT an exception! Real J&T exception scans always carry `พัสดุมีปัญหา`.
+        if (
+            "พัสดุมีปัญหา" in st_txt
+            or "พัสดุมีปัญหา" in desc_txt
+            or ("พัสดุตกค้าง" in st_txt and st_txt != "拆袋")
+            or "attempt to deliver your package failed" in low_desc
+            or "could not be contacted" in low_desc
+        ):
+            if not has_problem_scan:
+                has_problem_scan = True
+                problem_ev = ev
+
+        if (
+            ("นำจ่ายพัสดุ" in st_txt or "กำลังนำจ่ายพัสดุ" in desc_txt or "out for delivery" in low_desc)
+            and "03Bang Yai057" not in desc_txt
+            and "03Bang Yai10" not in desc_txt
+            and "return package" not in low_desc
+        ):
+            delivery_attempt_count += 1
+            if len(op_time) >= 10:
+                delivery_attempt_days.add(op_time[:10])
+
+    if pickup_dt is None:
+        pickup_dt = parcel_tracker._parse_bkk_dt(str(order_row.get("SendTime") or ""))
+
+    age_hours = (cur_now - pickup_dt).total_seconds() / 3600.0 if pickup_dt else 0.0
+    age_days = round(age_hours / 24.0, 1)
+
+    if has_return_initiated and return_ev:
+        return {
+            "tier": 3,
+            "tier_key": "return_initiated",
+            "badge": "🔴 ขนส่งทำเรื่องตีกลับพัสดุ (ด่วนที่สุด!)",
+            "reason": f"{return_ev.get('LogisticsStatus') or 'ตีกลับพัสดุ'} ({str(return_ev.get('OperationTime') or '')[:16]})",
+            "age_days": age_days,
+            "latest_status": latest_st or latest_desc[:60],
+            "latest_time": latest_time[:16],
+        }
+
+    if has_problem_scan and problem_ev:
+        return {
+            "tier": 2,
+            "tier_key": "problem_scan",
+            "badge": "🟠 ขนส่งสแกนพัสดุมีปัญหา / ตกค้าง (เสี่ยงตีกลับ!)",
+            "reason": f"{problem_ev.get('Description') or problem_ev.get('LogisticsStatus')} ({str(problem_ev.get('OperationTime') or '')[:16]})",
+            "age_days": age_days,
+            "latest_status": latest_st or latest_desc[:60],
+            "latest_time": latest_time[:16],
+        }
+
+    if len(delivery_attempt_days) >= repeat_attempts_threshold and age_hours >= 40.0:
+        return {
+            "tier": 1,
+            "tier_key": "delayed_or_repeated",
+            "badge": f"🟡 นำจ่ายซ้ำ {delivery_attempt_count} รอบ ({len(delivery_attempt_days)} วัน) ยังไม่สำเร็จ",
+            "reason": f"ค้าง {age_days} วัน · ล่าสุด: {latest_st or latest_desc[:50]} ({latest_time[:16]})",
+            "age_days": age_days,
+            "latest_status": latest_st or latest_desc[:60],
+            "latest_time": latest_time[:16],
+        }
+
+    if age_hours >= delay_hours_threshold:
+        return {
+            "tier": 1,
+            "tier_key": "delayed_or_repeated",
+            "badge": f"🟡 ขนส่งล่าช้าเกินกำหนด ({age_days} วัน ยังไม่ถึงลูกค้า)",
+            "reason": f"ล่าสุด: {latest_st or latest_desc[:55]} ({latest_time[:16]})",
+            "age_days": age_days,
+            "latest_status": latest_st or latest_desc[:60],
+            "latest_time": latest_time[:16],
+        }
+
+    return None
+
+
+def scan_buksukjai_delayed_orders(only_unalerted: bool = False) -> list[dict[str, Any]]:
+    """Scan recent ข้าวบุกสุขใจ chat/manual orders in JST ERP and return active delayed/problem/return-risk items."""
+    state = load_shipping_alert_state()
+    min_send_date = str(state.get("min_send_date") or "2026-11-22")
+    delay_h = float(state.get("delay_hours_threshold") or 72.0)
+    rep_thresh = int(state.get("repeat_delivery_attempts_threshold") or 2)
+    alerted_map = state.get("alerted_orders") or {}
+
+    jst_erp.restore_cookie_from_cloud_vault()
+    h = jst_erp._headers(json_body=True)
+
+    candidates: list[dict[str, Any]] = []
+    for page_idx in (1, 2):
+        resp = httpx.post(
+            "https://asia.jsterp.com/OMS/MiniShopOrder/NewQueryOrders",
+            headers=h,
+            json={
+                "RequestModel": {"SendFrom": "NewQueryOrders"},
+                "DataPage": {"pageSize": 200, "pageIndex": page_idx, "total": 0, "sizes": [50, 100, 200]},
+            },
+            timeout=25.0,
+        )
+        jst_erp.update_cookie_from_response(resp)
+        resp.raise_for_status()
+        rows_obj = (resp.json() or {}).get("Rows") or {}
+        cols = rows_obj.get("cols") or []
+        raw_rows = rows_obj.get("rows") or []
+        for raw in raw_rows:
+            row = dict(zip(cols, raw))
+            # Strictly ข้าวบุกสุขใจ ONLY (`ShopId == 20759963`)
+            if int(row.get("ShopId") or 0) != BUKSUKJAI_SHOP_ID and str(row.get("ShopName") or "").strip() != "ข้าวบุกสุขใจ":
+                continue
+            skus = row.get("Skus") or []
+            if any("MRBUK" in str(sk).upper() for sk in skus):
+                continue
+            tno = str(row.get("LogisticsTrackingNumber") or "").strip()
+            send_time = str(row.get("SendTime") or "").strip()
+            lst = str(row.get("LogisticsStatus") or "").strip()
+            if not tno or not send_time or send_time[:10] < min_send_date:
+                continue
+            if lst in ("Delivered", "Signed"):
+                continue
+            # Exclude marketplace masked orders where customer name & phone are hidden by TikTok/Shopee
+            order_from = str(row.get("OrderFrom") or "").strip().upper()
+            cust_phone = str(row.get("ReceiverMobileEn") or "").strip()
+            if order_from in ("TIKTOK_SHOP", "SHOPEE", "LAZADA") and "*" in cust_phone:
+                continue
+            candidates.append(row)
+
+    results: list[dict[str, Any]] = []
+    now_bkk = datetime.now(BKK_TZ)
+
+    def _fetch_one(r: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return r, parcel_tracker._fetch_trajectory_for_order(str(r.get("OrderId") or "").strip())
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        fetched_pairs = list(pool.map(_fetch_one, candidates))
+
+    for row, events in fetched_pairs:
+        oid = str(row.get("OrderId") or "").strip()
+        tno = str(row.get("LogisticsTrackingNumber") or "").strip()
+        courier = str(row.get("LogisticsCompanyName") or "J&T Express").strip()
+        cust_name = str(row.get("ReceiverName") or "-").strip()
+        cust_phone = str(row.get("ReceiverMobileEn") or "-").strip()
+
+        issue = classify_parcel_issue(
+            order_row=row,
+            events=events,
+            now_bkk=now_bkk,
+            delay_hours_threshold=delay_h,
+            repeat_attempts_threshold=rep_thresh,
+        )
+        if not issue:
+            continue
+
+        prev_rec = alerted_map.get(oid) or {}
+        prev_tier = int(prev_rec.get("max_tier") or 0)
+        tier_send_count = int(prev_rec.get("tier_send_count") or 0)
+        last_sent_date = str(prev_rec.get("last_sent_date") or "")
+        today_str = now_bkk.strftime("%Y-%m-%d")
+
+        if only_unalerted:
+            # Never alert the same order twice on the same calendar day unless its severity tier escalated
+            if last_sent_date == today_str and issue["tier"] <= prev_tier:
+                continue
+            # Cap reminders per tier so already-returning boxes don't repeat endlessly while in return transit
+            max_repeats_for_tier = 2 if issue["tier"] >= 3 else 3
+            if issue["tier"] <= prev_tier and tier_send_count >= max_repeats_for_tier:
+                continue
+
+        contact = _extract_destination_courier_contact(
+            courier_name=courier,
+            tracking_no=tno,
+            customer_phone=cust_phone,
+            events=events,
+        )
+
+        results.append({
+            "order_id": oid,
+            "customer_name": cust_name,
+            "customer_phone": cust_phone,
+            "tracking_no": tno,
+            "courier_name": courier,
+            "send_time": str(row.get("SendTime") or "")[:16],
+            "issue": issue,
+            "courier_contact": contact,
+        })
+
+    results.sort(key=lambda x: (-x["issue"]["tier"], -x["issue"]["age_days"]))
+    return results
+
+
+def format_ploy_group_shipping_alert(items: list[dict[str, Any]]) -> str:
+    """Format concise, actionable LINE alert message for กลุ่มคุณพลอย (`ข้าวบุกสุขใจ` only)."""
+    if not items:
+        return ""
+
+    lines = [
+        f"🚨 แจ้งเตือนพัสดุล่าช้า / เสี่ยงตีกลับ · ข้าวบุกสุขใจ ({len(items)} ออเดอร์)",
+        "รบกวนคุณพลอยช่วยประสานงานขนส่งปลายทางและลูกค้าค่ะ 🙏",
+        "━━━━━━━━━━━━━━",
+    ]
+
+    for idx, it in enumerate(items, start=1):
+        iss = it["issue"]
+        cc = it["courier_contact"]
+        lines.append(f"{idx}) {iss['badge']}")
+        lines.append(f"• ชื่อลูกค้า: {it['customer_name']}")
+        lines.append(f"• เบอร์โทรลูกค้า: {it['customer_phone']}")
+        lines.append(f"• เลขพัสดุ: {it['tracking_no']} ({it['courier_name']})")
+        lines.append(f"• ขนส่งปลายทาง: {cc['contact_display']}")
+        if not cc["driver_phone"] and cc["track_link"]:
+            hint = f" (กรอกเลขท้าย {cc['customer_last4']})" if cc["customer_last4"] else ""
+            lines.append(f"• เช็กเบอร์คนขับตรง{hint}: {cc['track_link']}")
+        lines.append(f"• รายละเอียด: {iss['reason']}")
+        if idx < len(items):
+            lines.append("──────────────")
+
+    return "\n".join(lines)
+
+
+def send_shipping_alert_via_pudding(
+    items: list[dict[str, Any]],
+    group_id: str | None = None,
+    mark_alerted: bool = True,
+) -> dict[str, Any]:
+    """Push the formatted shipping delay alert into กลุ่มคุณพลอย via พุดดิ้ง🍮 (@346zyzej)."""
+    if not items:
+        return {"status": "no_items", "count": 0}
+
+    target_gid = (group_id or "").strip() or admin_monitor_report.get_active_pudding_admin_group_id()
+    if not target_gid:
+        return {"status": "error", "error": "No target LINE group configured"}
+
+    page = get_page_by_brand_id("coachbot") or {}
+    token = (page.get("channels") or {}).get("line_channel_access_token", "").strip()
+    if not token:
+        return {"status": "error", "error": "Missing coachbot (@346zyzej) LINE access token"}
+
+    text = format_ploy_group_shipping_alert(items)
+    resp = httpx.post(
+        "https://api.line.me/v2/bot/message/push",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        },
+        json={
+            "to": target_gid,
+            "messages": [{"type": "text", "text": text[:4950]}],
+        },
+        timeout=15.0,
+    )
+    if resp.status_code != 200:
+        return {"status": "error", "http_status": resp.status_code, "body": resp.text}
+
+    if mark_alerted:
+        state = load_shipping_alert_state()
+        alerted = state.get("alerted_orders") or {}
+        now_bkk = datetime.now(BKK_TZ)
+        now_iso = now_bkk.isoformat()
+        today_str = now_bkk.strftime("%Y-%m-%d")
+        for it in items:
+            oid = it["order_id"]
+            prev_rec = alerted.get(oid) or {}
+            prev_tier = int(prev_rec.get("max_tier") or 0)
+            cur_tier = int(it["issue"]["tier"])
+            prev_cnt = int(prev_rec.get("tier_send_count") or 0)
+            next_cnt = 1 if cur_tier > prev_tier else (prev_cnt + 1)
+            alerted[oid] = {
+                "tracking_no": it["tracking_no"],
+                "customer_name": it["customer_name"],
+                "max_tier": max(prev_tier, cur_tier),
+                "tier_key": it["issue"]["tier_key"],
+                "tier_send_count": next_cnt,
+                "last_sent_date": today_str,
+                "last_alerted_at": now_iso,
+            }
+        state["alerted_orders"] = alerted
+        state["last_scan_date"] = today_str
+        state["last_scan_at"] = now_iso
+        save_shipping_alert_state(state)
+
+    return {"status": "ok", "group_id": target_gid, "count": len(items), "message": text}
+
+
+def run_scheduled_pudding_shipping_check() -> dict[str, Any]:
+    """Scheduled runner called from main.py loop ONCE daily at 07:00 AM BKK (`07:00–07:59`).
+    100% SILENT on days when `due_items` is empty (`สำหรับวันไหนถ้าไม่มีก็เงียบไปเลยนะไม่ต้องพูดอะไร`).
+    """
+    state = load_shipping_alert_state()
+    if not state.get("enabled", True):
+        return {"status": "disabled"}
+
+    now_bkk = datetime.now(BKK_TZ)
+    send_hour = int(state.get("send_hour_bkk", 7))
+    if now_bkk.hour != send_hour:
+        return {"status": "outside_hour"}
+
+    today_str = now_bkk.strftime("%Y-%m-%d")
+    if state.get("last_scan_date") == today_str:
+        return {"status": "already_scanned_today", "date": today_str}
+
+    due_items = scan_buksukjai_delayed_orders(only_unalerted=True)
+    state = load_shipping_alert_state()
+    state["last_scan_date"] = today_str
+    state["last_scan_at"] = now_bkk.isoformat()
+    save_shipping_alert_state(state)
+
+    if not due_items:
+        # 100% SILENT when there are no delayed or return-risk parcels today!
+        logger.info("🍮 07:00 AM BukSukjai shipping check (%s): 0 delayed/return-risk items -> staying 100%% silent.", today_str)
+        return {"status": "clean_silent", "date": today_str, "count": 0}
+
+    return send_shipping_alert_via_pudding(due_items, mark_alerted=True)
+
+
+def register_shipping_alert_routes(app: Any) -> None:
+    """Mount `/api/shipping-alert/preview` and `/api/shipping-alert/send`."""
+
+    @app.get("/api/shipping-alert/preview")
+    async def preview_shipping_alert(unalerted_only: int = 0):
+        import asyncio
+
+        items = await asyncio.to_thread(scan_buksukjai_delayed_orders, bool(unalerted_only))
+        return {
+            "status": "ok",
+            "brand_scope": "buksukjai_only",
+            "report_1am_enabled": False,
+            "count": len(items),
+            "items": items,
+            "line_preview": format_ploy_group_shipping_alert(items),
+        }
+
+    @app.post("/api/shipping-alert/send")
+    async def trigger_shipping_alert(group_id: str | None = None, unalerted_only: int = 1):
+        import asyncio
+
+        items = await asyncio.to_thread(scan_buksukjai_delayed_orders, bool(unalerted_only))
+        return await asyncio.to_thread(send_shipping_alert_via_pudding, items, group_id, True)
+

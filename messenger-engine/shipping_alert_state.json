@@ -1,0 +1,39 @@
+{
+  "enabled": true,
+  "brand_scope": "buksukjai_only",
+  "min_send_date": "2026-11-22",
+  "delay_hours_threshold": 72.0,
+  "repeat_delivery_attempts_threshold": 2,
+  "send_hour_bkk": 7,
+  "last_scan_date": "2026-12-02",
+  "last_scan_at": "2026-12-02T12:02:18.597406+07:00",
+  "alerted_orders": {
+    "269684": {
+      "tracking_no": "864975441702",
+      "customer_name": "เขมิกา/หน่อย",
+      "max_tier": 3,
+      "tier_key": "return_initiated",
+      "tier_send_count": 1,
+      "last_sent_date": "2026-12-02",
+      "last_alerted_at": "2026-12-02T12:02:18.597406+07:00"
+    },
+    "266852": {
+      "tracking_no": "864958689711",
+      "customer_name": "ธนชวรรณ รงคพรรณพร",
+      "max_tier": 1,
+      "tier_key": "delayed_or_repeated",
+      "tier_send_count": 1,
+      "last_sent_date": "2026-12-02",
+      "last_alerted_at": "2026-12-02T12:02:18.597406+07:00"
+    },
+    "267997": {
+      "tracking_no": "864970460082",
+      "customer_name": "วรเนตร เนตร์สิงหนาท",
+      "max_tier": 1,
+      "tier_key": "delayed_or_repeated",
+      "tier_send_count": 1,
+      "last_sent_date": "2026-12-02",
+      "last_alerted_at": "2026-12-02T12:02:18.597406+07:00"
+    }
+  }
+}

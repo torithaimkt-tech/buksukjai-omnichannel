@@ -983,12 +983,14 @@ def fetch_live_24h_buksukjai_metrics(target_date: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def should_run_daily_1am_admin_report() -> tuple[bool, str]:
-    """Check if it is 01:00–01:59 AM Bangkok time and yesterday's 24h report has not been sent yet."""
+    """Check if 01:00 AM report is enabled (disabled 2026-12-02: Pudding switched to Shipping Delay/Return Alert only)."""
     now_bkk = datetime.now(BKK_TZ)
     target_date = (now_bkk - timedelta(days=1)).strftime("%Y-%m-%d")
+    state = load_admin_report_state()
+    if not state.get("report_1am_enabled", False):
+        return False, target_date
     if now_bkk.hour != 1:
         return False, target_date
-    state = load_admin_report_state()
     if state.get("last_1am_report_date") == target_date:
         return False, target_date
     if not get_active_pudding_admin_group_id():
@@ -1477,7 +1479,8 @@ def register_admin_report_routes(app: Any) -> None:
             "status": "ok",
             "bot": "พุดดิ้ง🍮 (@346zyzej)",
             "silent_mode": True,
-            "schedule_time_bkk": "01:00",
+            "report_1am_enabled": bool(state.get("report_1am_enabled", False)),
+            "shipping_alert_schedule_bkk": "07:00 (once_daily_silent_if_empty)",
             "active_admin_group_id": get_active_pudding_admin_group_id(),
             "pages_connected": {k: bool(v) for k, v in toks.items()},
             "state": public_state,

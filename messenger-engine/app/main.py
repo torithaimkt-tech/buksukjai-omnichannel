@@ -1820,17 +1820,11 @@ async def _boom_morning_stock_scheduler_loop() -> None:
                     )
 
             if get_page_by_brand_id("coachbot").get("active", False):
-                from . import admin_monitor_report
+                from . import pudding_shipping_alert
 
-                should_send_1am, target_1am_date = await asyncio.to_thread(
-                    admin_monitor_report.should_run_daily_1am_admin_report
+                await asyncio.to_thread(
+                    pudding_shipping_alert.run_scheduled_pudding_shipping_check
                 )
-                if should_send_1am:
-                    logger.info("Sending 01:00 AM 3-Page Admin Report via พุดดิ้ง🍮 (%s)...", target_1am_date)
-                    await asyncio.to_thread(
-                        admin_monitor_report.run_and_send_daily_1am_admin_report,
-                        target_1am_date,
-                    )
             cycle += 1
         except Exception as exc:
             logger.warning("Boom morning stock scheduler warning: %s", exc)
@@ -2115,5 +2109,7 @@ async def health():
 
 
 from . import admin_monitor_report as _admin_monitor_mod  # noqa: E402
+from . import pudding_shipping_alert as _pudding_ship_mod  # noqa: E402
 
 _admin_monitor_mod.register_admin_report_routes(app)
+_pudding_ship_mod.register_shipping_alert_routes(app)

@@ -600,7 +600,7 @@ def inspect_order_tracking_status(order_row: dict[str, Any]) -> dict[str, Any]:
             pickup_op_time = op_time
             is_picked_up = True
 
-        if (
+        if ("ตีกลับ" not in st_txt and "ตีกลับ" not in desc_txt and "return" not in desc_txt.lower()) and (
             "เซ็นรับ" in st_txt
             or "เซ็นรับแล้ว" in desc_txt
             or "จัดส่งสำเร็จ" in desc_txt
