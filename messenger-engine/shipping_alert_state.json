@@ -5,8 +5,15 @@
   "delay_hours_threshold": 72.0,
   "repeat_delivery_attempts_threshold": 2,
   "send_hour_bkk": 7,
-  "last_scan_date": "2026-12-02",
-  "last_scan_at": "2026-12-02T12:02:18.597406+07:00",
+  "last_scan_date": "2026-12-03",
+  "last_scan_at": "2026-12-03T07:01:01.250153+07:00",
+  "alerted_tracking_numbers": [
+    "864975441702",
+    "864958689711",
+    "864970460082",
+    "864976860926",
+    "864963183851"
+  ],
   "alerted_orders": {
     "269684": {
       "tracking_no": "864975441702",
@@ -29,11 +36,29 @@
     "267997": {
       "tracking_no": "864970460082",
       "customer_name": "วรเนตร เนตร์สิงหนาท",
-      "max_tier": 1,
-      "tier_key": "delayed_or_repeated",
+      "max_tier": 2,
+      "tier_key": "problem_scan",
       "tier_send_count": 1,
       "last_sent_date": "2026-12-02",
       "last_alerted_at": "2026-12-02T12:02:18.597406+07:00"
+    },
+    "272796": {
+      "tracking_no": "864976860926",
+      "customer_name": "ทัศนีย์",
+      "max_tier": 2,
+      "tier_key": "problem_scan",
+      "tier_send_count": 1,
+      "last_sent_date": "2026-12-03",
+      "last_alerted_at": "2026-12-03T07:01:01.250153+07:00"
+    },
+    "272758": {
+      "tracking_no": "864963183851",
+      "customer_name": "รัชพร กมลชนกกุล",
+      "max_tier": 2,
+      "tier_key": "problem_scan",
+      "tier_send_count": 1,
+      "last_sent_date": "2026-12-03",
+      "last_alerted_at": "2026-12-03T07:01:01.250153+07:00"
     }
   }
 }

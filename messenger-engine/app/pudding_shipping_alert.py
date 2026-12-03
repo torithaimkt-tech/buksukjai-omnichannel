@@ -52,6 +52,7 @@ def load_shipping_alert_state() -> dict[str, Any]:
         "send_hour_bkk": 7,
         "last_scan_date": "",
         "last_scan_at": "",
+        "alerted_tracking_numbers": [],
         "alerted_orders": {},
     }
     file_st: dict[str, Any] = {}
@@ -93,6 +94,18 @@ def load_shipping_alert_state() -> dict[str, Any]:
         if not isinstance(cur, dict) or str(rec.get("last_alerted_at") or "") >= str(cur.get("last_alerted_at") or ""):
             merged_orders[oid] = rec
     merged["alerted_orders"] = merged_orders
+
+    tno_set: set[str] = set()
+    for t in (file_st.get("alerted_tracking_numbers") or []):
+        if str(t).strip():
+            tno_set.add(str(t).strip())
+    for t in (db_st.get("alerted_tracking_numbers") or []):
+        if str(t).strip():
+            tno_set.add(str(t).strip())
+    for rec in merged_orders.values():
+        if isinstance(rec, dict) and str(rec.get("tracking_no") or "").strip():
+            tno_set.add(str(rec["tracking_no"]).strip())
+    merged["alerted_tracking_numbers"] = sorted(tno_set)
     return merged
 
 
@@ -109,6 +122,7 @@ def save_shipping_alert_state(state: dict[str, Any]) -> None:
         compact = {
             "last_scan_date": state.get("last_scan_date", ""),
             "last_scan_at": state.get("last_scan_at", ""),
+            "alerted_tracking_numbers": state.get("alerted_tracking_numbers", []),
             "alerted_orders": state.get("alerted_orders", {}),
         }
         database.get_or_create_session(
@@ -238,12 +252,15 @@ def classify_parcel_issue(
     if "เซ็นรับพัสดุตีกลับ" in latest_st or "ถูกตีกลับและเซ็นรับแล้ว" in latest_desc or "has been returned to the seller" in latest_desc.lower():
         return None
 
-    # Check all events for active return or problem scans
+    # Check all events for active return or problem scans AND compute the EARLIEST timestamp
+    # at which this order first became alertable (`first_alert_dt`) for stateless 1-shot safety.
     has_return_initiated = False
     return_ev = None
+    earliest_return_dt: datetime | None = None
     has_problem_scan = False
     problem_ev = None
-    delivery_attempt_days: set[str] = set()
+    earliest_problem_dt: datetime | None = None
+    delivery_attempt_by_day: dict[str, datetime] = {}
     delivery_attempt_count = 0
     pickup_dt: datetime | None = None
 
@@ -251,17 +268,19 @@ def classify_parcel_issue(
         st_txt = str(ev.get("LogisticsStatus") or "").strip()
         desc_txt = str(ev.get("Description") or "").strip()
         op_time = str(ev.get("OperationTime") or "").strip()
+        ev_dt = parcel_tracker._parse_bkk_dt(op_time)
         low_desc = desc_txt.lower()
 
         if "รับพัสดุ" == st_txt or "รับพัสดุแล้ว" in desc_txt or "collected by our carrier" in low_desc:
-            dt = parcel_tracker._parse_bkk_dt(op_time)
-            if dt and (pickup_dt is None or dt < pickup_dt):
-                pickup_dt = dt
+            if ev_dt and (pickup_dt is None or ev_dt < pickup_dt):
+                pickup_dt = ev_dt
 
         if "ตีกลับพัสดุ" in st_txt or "ขอตีกลับพัสดุ" in desc_txt or "being returned to the seller" in low_desc or "will be returned to the seller" in low_desc:
             if not has_return_initiated:
                 has_return_initiated = True
                 return_ev = ev
+            if ev_dt and (earliest_return_dt is None or ev_dt < earliest_return_dt):
+                earliest_return_dt = ev_dt
 
         # Note: J&T mistranslates Chinese `拆袋` (unbagging mail sack at morning arrival) as `สแกน【พัสดุตกค้าง】`,
         # which is NOT an exception! Real J&T exception scans always carry `พัสดุมีปัญหา`.
@@ -275,6 +294,8 @@ def classify_parcel_issue(
             if not has_problem_scan:
                 has_problem_scan = True
                 problem_ev = ev
+            if ev_dt and (earliest_problem_dt is None or ev_dt < earliest_problem_dt):
+                earliest_problem_dt = ev_dt
 
         if (
             ("นำจ่ายพัสดุ" in st_txt or "กำลังนำจ่ายพัสดุ" in desc_txt or "out for delivery" in low_desc)
@@ -283,14 +304,35 @@ def classify_parcel_issue(
             and "return package" not in low_desc
         ):
             delivery_attempt_count += 1
-            if len(op_time) >= 10:
-                delivery_attempt_days.add(op_time[:10])
+            if len(op_time) >= 10 and ev_dt:
+                day_k = op_time[:10]
+                if day_k not in delivery_attempt_by_day or ev_dt < delivery_attempt_by_day[day_k]:
+                    delivery_attempt_by_day[day_k] = ev_dt
 
     if pickup_dt is None:
         pickup_dt = parcel_tracker._parse_bkk_dt(str(order_row.get("SendTime") or ""))
 
     age_hours = (cur_now - pickup_dt).total_seconds() / 3600.0 if pickup_dt else 0.0
     age_days = round(age_hours / 24.0, 1)
+
+    trigger_dts: list[datetime] = []
+    if earliest_return_dt:
+        trigger_dts.append(earliest_return_dt)
+    if earliest_problem_dt:
+        trigger_dts.append(earliest_problem_dt)
+    sorted_attempt_days = sorted(delivery_attempt_by_day.keys())
+    if len(sorted_attempt_days) >= repeat_attempts_threshold and age_hours >= 40.0:
+        nth_day_dt = delivery_attempt_by_day[sorted_attempt_days[repeat_attempts_threshold - 1]]
+        if pickup_dt:
+            trigger_dts.append(max(nth_day_dt, pickup_dt + timedelta(hours=40.0)))
+        else:
+            trigger_dts.append(nth_day_dt)
+    if pickup_dt and age_hours >= delay_hours_threshold:
+        trigger_dts.append(pickup_dt + timedelta(hours=delay_hours_threshold))
+
+    first_alert_dt = min(trigger_dts) if trigger_dts else None
+    first_alert_iso = first_alert_dt.isoformat() if first_alert_dt else ""
+    delivery_attempt_days = set(sorted_attempt_days)
 
     if has_return_initiated and return_ev:
         return {
@@ -301,6 +343,7 @@ def classify_parcel_issue(
             "age_days": age_days,
             "latest_status": latest_st or latest_desc[:60],
             "latest_time": latest_time[:16],
+            "first_alert_iso": first_alert_iso,
         }
 
     if has_problem_scan and problem_ev:
@@ -312,6 +355,7 @@ def classify_parcel_issue(
             "age_days": age_days,
             "latest_status": latest_st or latest_desc[:60],
             "latest_time": latest_time[:16],
+            "first_alert_iso": first_alert_iso,
         }
 
     if len(delivery_attempt_days) >= repeat_attempts_threshold and age_hours >= 40.0:
@@ -323,6 +367,7 @@ def classify_parcel_issue(
             "age_days": age_days,
             "latest_status": latest_st or latest_desc[:60],
             "latest_time": latest_time[:16],
+            "first_alert_iso": first_alert_iso,
         }
 
     if age_hours >= delay_hours_threshold:
@@ -334,6 +379,7 @@ def classify_parcel_issue(
             "age_days": age_days,
             "latest_status": latest_st or latest_desc[:60],
             "latest_time": latest_time[:16],
+            "first_alert_iso": first_alert_iso,
         }
 
     return None
@@ -346,6 +392,10 @@ def scan_buksukjai_delayed_orders(only_unalerted: bool = False) -> list[dict[str
     delay_h = float(state.get("delay_hours_threshold") or 72.0)
     rep_thresh = int(state.get("repeat_delivery_attempts_threshold") or 2)
     alerted_map = state.get("alerted_orders") or {}
+    alerted_tno_set = set(str(x).strip() for x in (state.get("alerted_tracking_numbers") or []) if str(x).strip())
+    for rec in alerted_map.values():
+        if isinstance(rec, dict) and str(rec.get("tracking_no") or "").strip():
+            alerted_tno_set.add(str(rec["tracking_no"]).strip())
 
     jst_erp.restore_cookie_from_cloud_vault()
     h = jst_erp._headers(json_body=True)
@@ -414,20 +464,20 @@ def scan_buksukjai_delayed_orders(only_unalerted: bool = False) -> list[dict[str
         if not issue:
             continue
 
-        prev_rec = alerted_map.get(oid) or {}
-        prev_tier = int(prev_rec.get("max_tier") or 0)
-        tier_send_count = int(prev_rec.get("tier_send_count") or 0)
-        last_sent_date = str(prev_rec.get("last_sent_date") or "")
-        today_str = now_bkk.strftime("%Y-%m-%d")
-
         if only_unalerted:
-            # Never alert the same order twice on the same calendar day unless its severity tier escalated
-            if last_sent_date == today_str and issue["tier"] <= prev_tier:
+            # IRONCLAD RULE: 1 Tracking Number / 1 Order ID = Alerted ONCE FOREVER!
+            # Never resend any tracking number or order ID that was already sent on any previous day,
+            # even if its status later changes (e.g. repeated attempt -> problem -> return), so admins never double-chase.
+            if oid in alerted_map or tno in alerted_tno_set:
                 continue
-            # Cap reminders per tier so already-returning boxes don't repeat endlessly while in return transit
-            max_repeats_for_tier = 2 if issue["tier"] >= 3 else 3
-            if issue["tier"] <= prev_tier and tier_send_count >= max_repeats_for_tier:
-                continue
+
+            # Stateless container-restart guard: if this parcel FIRST became alertable more than 26 hours ago,
+            # it already belonged to a prior morning's 07:00 AM window, so never re-alert old historical cases.
+            first_iso = str(issue.get("first_alert_iso") or "")
+            if first_iso:
+                first_dt = parcel_tracker._parse_bkk_dt(first_iso)
+                if first_dt and (now_bkk - first_dt).total_seconds() > 26.0 * 3600.0:
+                    continue
 
         contact = _extract_destination_courier_contact(
             courier_name=courier,
@@ -517,25 +567,25 @@ def send_shipping_alert_via_pudding(
     if mark_alerted:
         state = load_shipping_alert_state()
         alerted = state.get("alerted_orders") or {}
+        tno_set = set(str(x).strip() for x in (state.get("alerted_tracking_numbers") or []) if str(x).strip())
         now_bkk = datetime.now(BKK_TZ)
         now_iso = now_bkk.isoformat()
         today_str = now_bkk.strftime("%Y-%m-%d")
         for it in items:
             oid = it["order_id"]
-            prev_rec = alerted.get(oid) or {}
-            prev_tier = int(prev_rec.get("max_tier") or 0)
-            cur_tier = int(it["issue"]["tier"])
-            prev_cnt = int(prev_rec.get("tier_send_count") or 0)
-            next_cnt = 1 if cur_tier > prev_tier else (prev_cnt + 1)
+            tno = str(it["tracking_no"] or "").strip()
+            if tno:
+                tno_set.add(tno)
             alerted[oid] = {
-                "tracking_no": it["tracking_no"],
+                "tracking_no": tno,
                 "customer_name": it["customer_name"],
-                "max_tier": max(prev_tier, cur_tier),
+                "max_tier": int(it["issue"]["tier"]),
                 "tier_key": it["issue"]["tier_key"],
-                "tier_send_count": next_cnt,
+                "tier_send_count": 1,
                 "last_sent_date": today_str,
                 "last_alerted_at": now_iso,
             }
+        state["alerted_tracking_numbers"] = sorted(tno_set)
         state["alerted_orders"] = alerted
         state["last_scan_date"] = today_str
         state["last_scan_at"] = now_iso
