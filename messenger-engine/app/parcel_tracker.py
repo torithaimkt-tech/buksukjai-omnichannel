@@ -207,7 +207,11 @@ def import_encrypted_parcel_vault(envelope: dict[str, Any], force: bool = False)
                 cur_ord.get("stage2_delivered_sent_at") or r_ord.get("stage2_delivered_sent_at") or ""
             )
             merged["is_picked_up"] = bool(cur_ord.get("is_picked_up") or r_ord.get("is_picked_up"))
-            merged["is_delivered"] = bool(cur_ord.get("is_delivered") or r_ord.get("is_delivered"))
+            merged["is_returned"] = bool(cur_ord.get("is_returned") or r_ord.get("is_returned"))
+            if merged["is_returned"]:
+                merged["is_delivered"] = False
+            else:
+                merged["is_delivered"] = bool(cur_ord.get("is_delivered") or r_ord.get("is_delivered"))
             merged_orders[oid] = merged
 
     merged_phones = dict(local_st.get("phone_index") or {})
@@ -530,8 +534,44 @@ def build_stage2_delivered_message(
     return pool[idx], idx
 
 
-def _fetch_trajectory_for_order(order_id: int | str) -> list[dict[str, Any]]:
-    """Trigger JST ERP trajectory refresh and return sorted scan events (newest first)."""
+def _batch_refresh_trajectories(order_ids: list[int | str], wait_seconds: float = 2.2) -> None:
+    """Trigger JST ERP asynchronous courier trajectory pull in batch and wait briefly so fresh scans settle."""
+    clean_ints: list[int] = []
+    for raw_id in order_ids:
+        try:
+            oid_int = int(str(raw_id).strip())
+            if oid_int > 0 and oid_int not in clean_ints:
+                clean_ints.append(oid_int)
+        except Exception:
+            continue
+    if not clean_ints:
+        return
+
+    h = jst_erp._headers(json_body=True)
+    h["Origin"] = "https://asia.jsterp.com"
+    h["Referer"] = "https://asia.jsterp.com/OMS/Order/OrderManage"
+
+    sent_any = False
+    for i in range(0, len(clean_ints), 80):
+        chunk = clean_ints[i : i + 80]
+        try:
+            r_upd = httpx.post(
+                "https://asia.jsterp.com/OMS/OrderLogistics/UpdateLogisticsTrajectory",
+                headers=h,
+                json=[{"ShopId": BUKSUKJAI_SHOP_ID, "OrderId": x} for x in chunk],
+                timeout=15.0,
+            )
+            jst_erp.update_cookie_from_response(r_upd)
+            sent_any = True
+        except Exception as exc:
+            logger.debug("Batch UpdateLogisticsTrajectory warning: %s", exc)
+
+    if sent_any and wait_seconds > 0:
+        time.sleep(wait_seconds)
+
+
+def _fetch_trajectory_for_order(order_id: int | str, skip_update: bool = False) -> list[dict[str, Any]]:
+    """Trigger JST ERP trajectory refresh (unless already batch-refreshed) and return sorted scan events (newest first)."""
     try:
         oid_int = int(str(order_id).strip())
     except Exception:
@@ -541,16 +581,18 @@ def _fetch_trajectory_for_order(order_id: int | str) -> list[dict[str, Any]]:
     h["Origin"] = "https://asia.jsterp.com"
     h["Referer"] = "https://asia.jsterp.com/OMS/Order/OrderManage"
 
-    try:
-        r_upd = httpx.post(
-            "https://asia.jsterp.com/OMS/OrderLogistics/UpdateLogisticsTrajectory",
-            headers=h,
-            json=[{"ShopId": BUKSUKJAI_SHOP_ID, "OrderId": oid_int}],
-            timeout=12.0,
-        )
-        jst_erp.update_cookie_from_response(r_upd)
-    except Exception as exc:
-        logger.debug("UpdateLogisticsTrajectory warning for %s: %s", oid_int, exc)
+    if not skip_update:
+        try:
+            r_upd = httpx.post(
+                "https://asia.jsterp.com/OMS/OrderLogistics/UpdateLogisticsTrajectory",
+                headers=h,
+                json=[{"ShopId": BUKSUKJAI_SHOP_ID, "OrderId": oid_int}],
+                timeout=12.0,
+            )
+            jst_erp.update_cookie_from_response(r_upd)
+            time.sleep(0.8)
+        except Exception as exc:
+            logger.debug("UpdateLogisticsTrajectory warning for %s: %s", oid_int, exc)
 
     try:
         r_get = httpx.post(
@@ -568,8 +610,69 @@ def _fetch_trajectory_for_order(order_id: int | str) -> list[dict[str, Any]]:
         return []
 
 
-def inspect_order_tracking_status(order_row: dict[str, Any]) -> dict[str, Any]:
-    """Inspect a JST ERP order row + live courier trajectory to determine Stage 1 (picked up) & Stage 2 (delivered)."""
+_RETURN_STATUS_OR_DESC_MARKERS = (
+    "ตีกลับ",
+    "เซ็นชื่อตีกลับ",
+    "เซ็นรับพัสดุตีกลับ",
+    "ถูกตีกลับ",
+    "ขอตีกลับ",
+    "คืนผู้ส่ง",
+    "ส่งคืนผู้ส่ง",
+    "ส่งคืนต้นทาง",
+    "ปฏิเสธรับ",
+    "ปฏิเสธการรับ",
+    "returned to the seller",
+    "being returned",
+    "will be returned",
+    "return package",
+    "return to sender",
+    "return transit",
+    "package rejected",
+)
+
+_SIGNER_BRACKET_RE = re.compile(r"ผู้เซ็นรับ[：:]\s*(?:【([^】]*)】|\[([^\]]*)\])")
+
+
+def _extract_order_label_codes(order_row: dict[str, Any]) -> set[str]:
+    codes: set[str] = set()
+    for lb in (order_row.get("Labels") or []):
+        if isinstance(lb, list):
+            for idx in (3, 4):
+                if len(lb) > idx and str(lb[idx] or "").strip():
+                    codes.add(str(lb[idx]).strip())
+        elif isinstance(lb, dict):
+            for k in ("Code", "Name", "LabelName", "code", "name"):
+                if str(lb.get(k) or "").strip():
+                    codes.add(str(lb[k]).strip())
+        elif isinstance(lb, str) and lb.strip():
+            codes.add(lb.strip())
+    return codes
+
+
+def _is_return_text(st_txt: str, desc_txt: str) -> bool:
+    combined_low = f"{st_txt} {desc_txt}".lower()
+    return any(mk in combined_low for mk in _RETURN_STATUS_OR_DESC_MARKERS)
+
+
+def _is_origin_bangyai_branch(text: str) -> bool:
+    low = (text or "").lower()
+    return "03bang yai" in low or "bang yai" in low or "bangyai" in low or "บางใหญ่" in low
+
+
+def inspect_order_tracking_status(
+    order_row: dict[str, Any],
+    skip_trajectory_update: bool = False,
+) -> dict[str, Any]:
+    """Inspect a JST ERP order row + live courier trajectory to determine Stage 1 (picked up) & Stage 2 (delivered).
+
+    Enforces 3-Layer Customer Anti-False-Delivery Safety Lock:
+    1. Layer 1 (Return Labels & Full-Trajectory Return Block): Any `Returned` / `OrderReturnGeneral` / `ReturnReceived`
+       label OR any `ตีกลับ` / `return` scan anywhere in the trajectory permanently sets `is_returned=True` and `is_delivered=False`.
+    2. Layer 2 (Strict Delivery Status & Signer Verification): Requires explicit customer delivery scan and blocks
+       empty signer brackets (`ผู้เซ็นรับ：【】`) unless JST explicitly carries the `Signed` label with zero return flags.
+    3. Layer 3 (Origin Warehouse `Bang Yai` Anti-Boomerang Guard): If the customer's shipping address is NOT in Bang Yai,
+       any delivery/out-for-delivery scan at our origin `Bang Yai` hub (`03Bang Yai10` / `03Bang Yai16`) is blocked as a return.
+    """
     order_id = str(order_row.get("OrderId") or "").strip()
     tracking_no = str(order_row.get("LogisticsTrackingNumber") or "").strip()
     courier_name = str(order_row.get("LogisticsCompanyName") or "J&T Express").strip()
@@ -577,7 +680,19 @@ def inspect_order_tracking_status(order_row: dict[str, Any]) -> dict[str, Any]:
     send_time = str(order_row.get("SendTime") or "").strip()
     sign_time = str(order_row.get("SignTime") or "").strip()
 
-    raw_events = _fetch_trajectory_for_order(order_id) if order_id and tracking_no else []
+    label_codes = _extract_order_label_codes(order_row)
+    label_codes_low = {c.lower() for c in label_codes}
+    has_signed_label = "signed" in label_codes_low
+    has_return_label = any(
+        ("return" in c or "ตีกลับ" in c or "คืนสินค้า" in c)
+        for c in label_codes_low
+    ) or bool(str(order_row.get("PlatformReturnMessage") or "").strip())
+
+    raw_events = (
+        _fetch_trajectory_for_order(order_id, skip_update=skip_trajectory_update)
+        if order_id and tracking_no
+        else []
+    )
     events = [
         ev
         for ev in raw_events
@@ -586,34 +701,98 @@ def inspect_order_tracking_status(order_row: dict[str, Any]) -> dict[str, Any]:
         or str(ev.get("Description") or "").strip()
     ]
 
+    # Layer 1: Check order labels + scan EVERY trajectory event for return/rejection markers FIRST
+    has_return_event = any(
+        _is_return_text(
+            str(ev.get("LogisticsStatus") or "").strip(),
+            str(ev.get("Description") or "").strip(),
+        )
+        for ev in events
+    )
+    is_returned = bool(has_return_label or has_return_event)
+
+    dest_addr_combined = " ".join(
+        str(order_row.get(k) or "")
+        for k in ("ReceiverAddress", "Address", "ReceiverCity", "ReceiverDistrict", "ReceiverTown")
+    )
+    customer_in_bangyai = (
+        "บางใหญ่" in dest_addr_combined
+        or "bang yai" in dest_addr_combined.lower()
+        or "bangyai" in dest_addr_combined.lower()
+    )
+
     is_picked_up = logistics_status in ("Collected", "Delivered", "Signed") or len(events) > 0
     is_delivered = False
     pickup_op_time = ""
     delivered_op_time = ""
 
-    for ev in events:
+    for idx, ev in enumerate(events):
         st_txt = str(ev.get("LogisticsStatus") or "").strip()
         desc_txt = str(ev.get("Description") or "").strip()
         op_time = str(ev.get("OperationTime") or "").strip()
+        st_low = st_txt.lower()
+        desc_low = desc_txt.lower()
 
-        if "รับพัสดุ" == st_txt or "รับพัสดุแล้ว" in desc_txt or st_txt.lower() == "collected":
+        if "รับพัสดุ" == st_txt or "รับพัสดุแล้ว" in desc_txt or st_low == "collected" or "collected by our carrier" in desc_low:
             pickup_op_time = op_time
             is_picked_up = True
 
-        if ("ตีกลับ" not in st_txt and "ตีกลับ" not in desc_txt and "return" not in desc_txt.lower()) and (
-            "เซ็นรับ" in st_txt
-            or "เซ็นรับแล้ว" in desc_txt
-            or "จัดส่งสำเร็จ" in desc_txt
-            or st_txt.lower() in ("delivered", "signed")
-        ):
-            is_delivered = True
-            is_picked_up = True
-            if not delivered_op_time:
-                delivered_op_time = op_time
+        if is_returned or _is_return_text(st_txt, desc_txt):
+            is_returned = True
+            continue
 
-    if not is_delivered and logistics_status in ("Delivered", "Signed"):
+        # Layer 2: Strict positive customer delivery match + empty-signer guard
+        is_delivery_candidate = (
+            st_txt in ("เซ็นรับพัสดุ", "จัดส่งสำเร็จ")
+            or st_low in ("delivered", "signed")
+            or "พัสดุได้เซ็นรับแล้ว" in desc_txt
+            or "จัดส่งสำเร็จ" in desc_txt
+            or "has been delivered" in desc_low
+        )
+        if not is_delivery_candidate:
+            continue
+
+        m_signer = _SIGNER_BRACKET_RE.search(desc_txt)
+        if m_signer is not None:
+            signer_name = (m_signer.group(1) or m_signer.group(2) or "").strip()
+            if not signer_name and not has_signed_label:
+                # Empty signer `ผู้เซ็นรับ：【】` without explicit `Signed` label -> block!
+                continue
+
+        # Layer 3: Origin Warehouse (`Bang Yai`) Anti-Boomerang Guard
+        if not customer_in_bangyai:
+            nearby_window = events[max(0, idx - 1) : min(len(events), idx + 3)]
+            returned_to_bangyai_hub = False
+            for near_ev in nearby_window:
+                near_st = str(near_ev.get("LogisticsStatus") or "").strip()
+                near_desc = str(near_ev.get("Description") or "").strip()
+                if "รับพัสดุ" in near_st or "03Bang Yai057" in near_desc:
+                    continue
+                if _is_origin_bangyai_branch(near_desc) and (
+                    near_ev is ev
+                    or "นำจ่ายพัสดุ" in near_st
+                    or "กำลังนำจ่ายพัสดุ" in near_desc
+                    or "มาถึง" in near_st
+                ):
+                    returned_to_bangyai_hub = True
+                    break
+            if returned_to_bangyai_hub:
+                is_returned = True
+                is_delivered = False
+                delivered_op_time = ""
+                continue
+
         is_delivered = True
-        delivered_op_time = sign_time or delivered_op_time
+        is_picked_up = True
+        if not delivered_op_time:
+            delivered_op_time = op_time
+
+    if is_returned:
+        is_delivered = False
+        delivered_op_time = ""
+    elif not is_delivered and has_signed_label and logistics_status in ("Delivered", "Signed") and sign_time:
+        is_delivered = True
+        delivered_op_time = sign_time
 
     if is_picked_up and not pickup_op_time:
         if events:
@@ -628,9 +807,10 @@ def inspect_order_tracking_status(order_row: dict[str, Any]) -> dict[str, Any]:
         "is_picked_up": is_picked_up,
         "pickup_time": pickup_op_time,
         "pickup_hhmm": _extract_hhmm(pickup_op_time),
+        "is_returned": is_returned,
         "is_delivered": is_delivered,
-        "delivered_time": delivered_op_time or sign_time,
-        "delivered_hhmm": _extract_hhmm(delivered_op_time or sign_time),
+        "delivered_time": delivered_op_time or (sign_time if is_delivered else ""),
+        "delivered_hhmm": _extract_hhmm(delivered_op_time or (sign_time if is_delivered else "")),
         "events_count": len(events),
         "events": events,
         "latest_event": events[0] if events else None,
@@ -1004,6 +1184,22 @@ async def check_and_send_parcel_tracking_updates(
     }
     state_dirty = False
 
+    # Pre-refresh trajectories in batch for active candidate orders so fresh courier scans settle before read
+    refresh_oids: list[str] = []
+    for _r in order_rows:
+        _oid = str(_r.get("OrderId") or "").strip()
+        _ot = str(_r.get("OrderTime") or "").strip()
+        _tno = str(_r.get("LogisticsTrackingNumber") or "").strip()
+        if not _oid or not _tno or _ot < cutoff_date:
+            continue
+        _saved = orders_state.get(_oid) or {}
+        if (_saved.get("stage2_delivered_sent_at") or _saved.get("is_returned")) and _saved.get("tracking_no") == _tno:
+            continue
+        if _is_eligible_buksukjai_chat_order(_r):
+            refresh_oids.append(_oid)
+    if refresh_oids:
+        await asyncio.to_thread(_batch_refresh_trajectories, refresh_oids, 2.2)
+
     for row in order_rows:
         order_id = str(row.get("OrderId") or "").strip()
         order_time = str(row.get("OrderTime") or "").strip()
@@ -1050,12 +1246,13 @@ async def check_and_send_parcel_tracking_updates(
         seen_psid_date.add(psid_date_key)
 
         saved_ord = orders_state.get(order_id) or {}
-        if saved_ord.get("stage2_delivered_sent_at") and saved_ord.get("tracking_no") == tracking_no:
+        if (saved_ord.get("stage2_delivered_sent_at") or saved_ord.get("is_returned")) and saved_ord.get("tracking_no") == tracking_no:
             continue
 
-        info = await asyncio.to_thread(inspect_order_tracking_status, row)
+        info = await asyncio.to_thread(inspect_order_tracking_status, row, True)
         courier_name = info["courier_name"]
         is_picked_up = info["is_picked_up"]
+        is_returned = bool(info.get("is_returned"))
         is_delivered = info["is_delivered"]
         pickup_time = info["pickup_time"]
         delivered_time = info["delivered_time"]
@@ -1074,12 +1271,25 @@ async def check_and_send_parcel_tracking_updates(
             "phone": phone,
             "is_picked_up": is_picked_up,
             "pickup_time": pickup_time,
+            "is_returned": is_returned,
             "is_delivered": is_delivered,
             "delivered_time": delivered_time,
             "delivered_hhmm": delivered_hhmm,
             "stage1_pickup_sent_at": saved_ord.get("stage1_pickup_sent_at", ""),
             "stage2_delivered_sent_at": saved_ord.get("stage2_delivered_sent_at", ""),
         }
+
+        # Layer 1-3 Hard Block: NEVER send Stage 1 or Stage 2 customer notifications on returned parcels!
+        if is_returned:
+            ord_record["is_delivered"] = False
+            if not ord_record["stage1_pickup_sent_at"]:
+                ord_record["stage1_pickup_sent_at"] = "blocked_returned_parcel"
+            if not ord_record["stage2_delivered_sent_at"]:
+                ord_record["stage2_delivered_sent_at"] = "blocked_returned_parcel"
+            orders_state[order_id] = ord_record
+            state_dirty = True
+            checked_orders.append({**ord_record, "action": "blocked_returned_parcel"})
+            continue
 
         # Guard against pre-activation historical deliveries
         if is_delivered and delivered_time and delivered_time <= baseline_delivered_before:
@@ -1266,7 +1476,14 @@ def lookup_customer_tracking_for_chat(psid: str, user_text: str = "") -> dict[st
         courier_name = info["courier_name"]
         events = info.get("events") or []
 
-        if info["is_delivered"]:
+        if info.get("is_returned"):
+            reply_msg = (
+                f"ตรวจสอบสถานะพัสดุให้เรียบร้อยแล้วค่ะ 🚚💚\n"
+                f"• ขนส่ง: {courier_name}\n"
+                f"• เลขพัสดุ: {tracking_no}\n"
+                f"• สถานะล่าสุด: อยู่ระหว่างให้แอดมินประสานงานติดตามกับทางขนส่งให้นะคะ 🙏✨"
+            )
+        elif info["is_delivered"]:
             hhmm_txt = f" เวลา {info['delivered_hhmm']} น." if info.get("delivered_hhmm") else ""
             reply_msg = (
                 f"ตรวจสอบสถานะพัสดุให้เรียบร้อยแล้วค่ะ 🚚💚\n"

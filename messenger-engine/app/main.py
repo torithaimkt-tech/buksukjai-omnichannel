@@ -230,10 +230,15 @@ async def lifespan(app: FastAPI):
 
     try:
         import asyncio
-        from . import jst_erp as _jst_boot, parcel_tracker as _pt_boot
+        from . import (
+            jst_erp as _jst_boot,
+            parcel_tracker as _pt_boot,
+            pudding_shipping_alert as _ps_boot,
+        )
 
         await asyncio.to_thread(_jst_boot.restore_cookie_from_cloud_vault)
         await asyncio.to_thread(_pt_boot.restore_parcel_vault_from_cloud)
+        await asyncio.to_thread(_ps_boot.restore_shipping_alert_vault_from_cloud)
     except Exception as _v_err:
         logger.warning("Startup JST/Parcel Cloud Vault check warning: %s", _v_err)
 

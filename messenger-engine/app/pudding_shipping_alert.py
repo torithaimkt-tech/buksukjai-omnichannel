@@ -11,10 +11,13 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 import json
 import logging
 from pathlib import Path
 import re
+import time
 from typing import Any
 
 import httpx
@@ -27,6 +30,7 @@ logger = logging.getLogger(__name__)
 BKK_TZ = timezone(timedelta(hours=7))
 BUKSUKJAI_SHOP_ID = 20759963
 ALERT_STATE_FILE = Path(__file__).resolve().parent.parent / "shipping_alert_state.json"
+SHIPPING_ALERT_VAULT_FILE = "shipping_alert_vault.json"
 DB_STATE_PSID = "coachbot:shipping_alert:state_v1"
 
 COURIER_CALL_CENTERS = {
@@ -137,6 +141,104 @@ def save_shipping_alert_state(state: dict[str, Any]) -> None:
         logger.debug("Could not mirror shipping_alert_state into DB: %s", exc)
 
 
+def _sign_shipping_alert_vault(updated_at: str, encrypted_blob: str) -> str:
+    master = jst_erp._get_vault_secret_bytes()
+    if not master or not updated_at or not encrypted_blob:
+        return ""
+    msg = f"shipping-alert-vault-v1:{updated_at}:{encrypted_blob}".encode("utf-8")
+    return hmac.new(master, msg, hashlib.sha256).hexdigest()
+
+
+def export_encrypted_shipping_alert_vault() -> dict[str, str]:
+    st = load_shipping_alert_state()
+    updated_at = str(st.get("last_scan_at") or "").strip() or datetime.now(BKK_TZ).isoformat()
+    compact = {
+        "last_scan_date": st.get("last_scan_date", ""),
+        "last_scan_at": updated_at,
+        "alerted_tracking_numbers": st.get("alerted_tracking_numbers", []),
+        "alerted_orders": st.get("alerted_orders", {}),
+    }
+    plaintext = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
+    enc = jst_erp.encrypt_cookie_blob(plaintext)
+    sig = _sign_shipping_alert_vault(updated_at, enc)
+    return {
+        "version": "1",
+        "state_updated_at": updated_at,
+        "persisted_state_enc": enc,
+        "vault_sig": sig,
+    }
+
+
+def import_encrypted_shipping_alert_vault(envelope: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(envelope, dict):
+        return {"status": "invalid_envelope"}
+    rem_ts = str(envelope.get("state_updated_at") or "").strip()
+    enc = str(envelope.get("persisted_state_enc") or "").strip()
+    sig = str(envelope.get("vault_sig") or "").strip()
+    if not rem_ts or not enc or not sig:
+        return {"status": "missing_fields"}
+    expected = _sign_shipping_alert_vault(rem_ts, enc)
+    if not expected or not hmac.compare_digest(sig, expected):
+        return {"status": "invalid_signature"}
+    dec = jst_erp.decrypt_cookie_blob(enc)
+    if not dec:
+        return {"status": "decryption_failed"}
+    try:
+        rem_data = json.loads(dec)
+    except Exception:
+        return {"status": "invalid_json"}
+
+    cur = load_shipping_alert_state()
+    merged_orders = dict(cur.get("alerted_orders") or {})
+    for oid, rec in (rem_data.get("alerted_orders") or {}).items():
+        if isinstance(rec, dict):
+            prev = merged_orders.get(oid)
+            if not isinstance(prev, dict) or str(rec.get("last_alerted_at") or "") >= str(prev.get("last_alerted_at") or ""):
+                merged_orders[oid] = rec
+    tno_set = set(str(x).strip() for x in (cur.get("alerted_tracking_numbers") or []) if str(x).strip())
+    for x in (rem_data.get("alerted_tracking_numbers") or []):
+        if str(x).strip():
+            tno_set.add(str(x).strip())
+    for rec in merged_orders.values():
+        if isinstance(rec, dict) and str(rec.get("tracking_no") or "").strip():
+            tno_set.add(str(rec["tracking_no"]).strip())
+
+    cur["alerted_orders"] = merged_orders
+    cur["alerted_tracking_numbers"] = sorted(tno_set)
+    if str(rem_data.get("last_scan_date") or "") > str(cur.get("last_scan_date") or ""):
+        cur["last_scan_date"] = rem_data["last_scan_date"]
+        cur["last_scan_at"] = rem_data.get("last_scan_at") or rem_ts
+    save_shipping_alert_state(cur)
+    return {"status": "adopted", "alerted_count": len(merged_orders)}
+
+
+def restore_shipping_alert_vault_from_cloud() -> dict[str, Any]:
+    ts_now = int(time.time())
+    repo = getattr(jst_erp, "JST_VAULT_REPO", "torithaimkt-tech/buksukjai-omnichannel")
+    branch = getattr(jst_erp, "JST_VAULT_BRANCH", "jst-vault")
+    urls = [
+        (
+            f"https://api.github.com/repos/{repo}/contents/{SHIPPING_ALERT_VAULT_FILE}?ref={branch}&t={ts_now}",
+            {"Accept": "application/vnd.github.raw", "User-Agent": "buksukjai-shipping-alert-vault/1.0"},
+        ),
+        (
+            f"https://raw.githubusercontent.com/{repo}/{branch}/{SHIPPING_ALERT_VAULT_FILE}?t={ts_now}",
+            {"Cache-Control": "no-cache", "User-Agent": "buksukjai-shipping-alert-vault/1.0"},
+        ),
+    ]
+    for u, hdrs in urls:
+        try:
+            r = httpx.get(u, headers=hdrs, timeout=8.0, follow_redirects=True)
+            if r.status_code == 200 and r.text.strip().startswith("{"):
+                res = import_encrypted_shipping_alert_vault(json.loads(r.text))
+                if res.get("status") == "adopted":
+                    logger.info("Shipping alert cloud vault restored: %s alerted orders", res.get("alerted_count"))
+                    return res
+        except Exception as exc:
+            logger.debug("Shipping alert vault fetch warning (%s): %s", u, exc)
+    return {"status": "vault_not_found_or_unreachable"}
+
+
 def _extract_destination_courier_contact(
     courier_name: str,
     tracking_no: str,
@@ -239,17 +341,31 @@ def classify_parcel_issue(
     latest_desc = str(latest.get("Description") or "").strip()
     latest_time = str(latest.get("OperationTime") or "").strip()
 
-    # Skip orders already delivered to customer OR already returned back & signed at seller warehouse
-    if ("ตีกลับ" not in latest_st and "ตีกลับ" not in latest_desc and "return" not in latest_desc.lower()) and (
-        "เซ็นรับ" in latest_st
-        or "เซ็นรับแล้ว" in latest_desc
-        or "จัดส่งสำเร็จ" in latest_desc
-        or "has been delivered" in latest_desc.lower()
-        or str(order_row.get("LogisticsStatus") or "").strip() in ("Delivered", "Signed")
+    label_codes_low = {c.lower() for c in parcel_tracker._extract_order_label_codes(order_row)}
+    has_return_received_label = "returnreceived" in label_codes_low
+    has_return_label = any(("return" in c or "ตีกลับ" in c) for c in label_codes_low)
+
+    # Skip orders already returned back & signed at seller warehouse
+    if (
+        has_return_received_label
+        or "เซ็นรับพัสดุตีกลับ" in latest_st
+        or "ถูกตีกลับและเซ็นรับแล้ว" in latest_desc
+        or "has been returned to the seller" in latest_desc.lower()
     ):
         return None
 
-    if "เซ็นรับพัสดุตีกลับ" in latest_st or "ถูกตีกลับและเซ็นรับแล้ว" in latest_desc or "has been returned to the seller" in latest_desc.lower():
+    # Skip orders genuinely delivered to customer (zero return labels and zero return text)
+    if (
+        not has_return_label
+        and not parcel_tracker._is_return_text(latest_st, latest_desc)
+        and (
+            latest_st in ("เซ็นรับพัสดุ", "จัดส่งสำเร็จ")
+            or "พัสดุได้เซ็นรับแล้ว" in latest_desc
+            or "จัดส่งสำเร็จ" in latest_desc
+            or "has been delivered" in latest_desc.lower()
+            or ("signed" in label_codes_low and str(order_row.get("LogisticsStatus") or "").strip() in ("Delivered", "Signed"))
+        )
+    ):
         return None
 
     # Check all events for active return or problem scans AND compute the EARLIEST timestamp
@@ -308,6 +424,13 @@ def classify_parcel_issue(
                 day_k = op_time[:10]
                 if day_k not in delivery_attempt_by_day or ev_dt < delivery_attempt_by_day[day_k]:
                     delivery_attempt_by_day[day_k] = ev_dt
+
+    if not has_return_initiated and has_return_label and events:
+        has_return_initiated = True
+        return_ev = events[0]
+        ev0_dt = parcel_tracker._parse_bkk_dt(str(events[0].get("OperationTime") or ""))
+        if ev0_dt:
+            earliest_return_dt = ev0_dt
 
     if pickup_dt is None:
         pickup_dt = parcel_tracker._parse_bkk_dt(str(order_row.get("SendTime") or ""))
@@ -441,10 +564,19 @@ def scan_buksukjai_delayed_orders(only_unalerted: bool = False) -> list[dict[str
     results: list[dict[str, Any]] = []
     now_bkk = datetime.now(BKK_TZ)
 
-    def _fetch_one(r: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-        return r, parcel_tracker._fetch_trajectory_for_order(str(r.get("OrderId") or "").strip())
+    if candidates:
+        parcel_tracker._batch_refresh_trajectories(
+            [str(r.get("OrderId") or "").strip() for r in candidates],
+            wait_seconds=2.2,
+        )
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    def _fetch_one(r: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        return r, parcel_tracker._fetch_trajectory_for_order(
+            str(r.get("OrderId") or "").strip(),
+            skip_update=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
         fetched_pairs = list(pool.map(_fetch_one, candidates))
 
     for row, events in fetched_pairs:
@@ -471,12 +603,12 @@ def scan_buksukjai_delayed_orders(only_unalerted: bool = False) -> list[dict[str
             if oid in alerted_map or tno in alerted_tno_set:
                 continue
 
-            # Stateless container-restart guard: if this parcel FIRST became alertable more than 26 hours ago,
-            # it already belonged to a prior morning's 07:00 AM window, so never re-alert old historical cases.
+            # Stateless container-restart guard: ignore ancient historical issues (> 96 hours old)
+            # while ensuring delayed courier syncs (> 26h) are NEVER silently dropped before 1st alert.
             first_iso = str(issue.get("first_alert_iso") or "")
             if first_iso:
                 first_dt = parcel_tracker._parse_bkk_dt(first_iso)
-                if first_dt and (now_bkk - first_dt).total_seconds() > 26.0 * 3600.0:
+                if first_dt and (now_bkk - first_dt).total_seconds() > 96.0 * 3600.0:
                     continue
 
         contact = _extract_destination_courier_contact(
@@ -641,6 +773,25 @@ def register_shipping_alert_routes(app: Any) -> None:
             "items": items,
             "line_preview": format_ploy_group_shipping_alert(items),
         }
+
+    @app.get("/api/shipping-alert/status")
+    async def get_shipping_alert_status():
+        st = load_shipping_alert_state()
+        return {
+            "status": "ok",
+            "brand_scope": st.get("brand_scope", "buksukjai_only"),
+            "enabled": bool(st.get("enabled", True)),
+            "send_hour_bkk": st.get("send_hour_bkk", 7),
+            "last_scan_date": st.get("last_scan_date", ""),
+            "last_scan_at": st.get("last_scan_at", ""),
+            "alerted_orders_count": len(st.get("alerted_orders") or {}),
+            "alerted_tracking_numbers": st.get("alerted_tracking_numbers") or [],
+            "alerted_orders": st.get("alerted_orders") or {},
+        }
+
+    @app.get("/api/jst/shipping-alert-vault")
+    async def api_get_shipping_alert_vault():
+        return {"status": "ok", **export_encrypted_shipping_alert_vault()}
 
     @app.post("/api/shipping-alert/send")
     async def trigger_shipping_alert(group_id: str | None = None, unalerted_only: int = 1):
